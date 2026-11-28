@@ -11,7 +11,7 @@ body:
     id: version
     attributes:
       label: App version / Versión de la app
-      placeholder: "v9.2.3-armv7-beta.2"
+      placeholder: "v9.2.3-armv7-beta.4"
     validations:
       required: true
   - type: input
@@ -39,7 +39,7 @@ body:
       label: Logs / Registros
       description: |
         Attach the files that exist in SOH/logs/ (drag them here) / Adjunta los archivos que existan en SOH/logs/ (arrástralos aquí):
-        device-info.txt, exit-reasons.txt, java-crash.txt, native-crash.txt, gfx-diag.txt, extract-diag.txt, java-diag.txt, zapd.txt and the latest .log
+        device-info.txt, exit-reasons.txt, java-crash.txt, native-crash.txt, gfx-diag.txt, extract-diag.txt, java-diag.txt, zapd.txt, perf.txt (if you created the folder perf_log) and the latest .log
   - type: checkboxes
     id: own-rom
     attributes:
