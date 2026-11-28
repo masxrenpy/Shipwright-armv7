@@ -1,0 +1,350 @@
+diff --git a/Android/app/build.gradle b/Android/app/build.gradle
+index c81d76b..73dfba5 100644
+--- a/Android/app/build.gradle
++++ b/Android/app/build.gradle
+@@ -20,8 +20,8 @@ android {
+         }
+         minSdkVersion 24
+         targetSdkVersion 33
+-        versionCode 12
+-        versionName "9.2.3-armv7-beta.3"
++        versionCode 13
++        versionName "9.2.3-armv7-beta.4"
+     }
+     signingConfigs {
+         release {
+diff --git a/Android/app/src/main/java/com/dishii/soh/MainActivity.java b/Android/app/src/main/java/com/dishii/soh/MainActivity.java
+index 9362152..5026004 100644
+--- a/Android/app/src/main/java/com/dishii/soh/MainActivity.java
++++ b/Android/app/src/main/java/com/dishii/soh/MainActivity.java
+@@ -132,7 +132,7 @@ public class MainActivity extends SDLActivity{
+     // Keeps the diagnostic files small: anything above 1 MB is removed at startup.
+     private void trimLogs() {
+         String[] names = { "java-diag.txt", "extract-diag.txt", "gfx-diag.txt", "zapd.txt", "java-crash.txt",
+-                "native-crash.txt" };
++                "native-crash.txt", "perf.txt" };
+         for (String name : names) {
+             File f = new File(getLogsDir(), name);
+             if (f.exists() && f.length() > 1024 * 1024) {
+diff --git a/soh/soh/OTRGlobals.cpp b/soh/soh/OTRGlobals.cpp
+index e964c36..9be1e2f 100644
+--- a/soh/soh/OTRGlobals.cpp
++++ b/soh/soh/OTRGlobals.cpp
+@@ -1,5 +1,13 @@
+ #include "OTRGlobals.h"
+ #include "OTRAudio.h"
++#ifdef __ANDROID__
++#include <chrono>
++#include <cmath>
++#include <errno.h>
++#include <sys/resource.h>
++#include <spdlog/fmt/fmt.h>
++#include "ship/PerfLog.h"
++#endif
+ #include <algorithm>
+ #include <atomic>
+ #include <filesystem>
+@@ -1162,7 +1170,230 @@ bool OTRGlobals::HasOriginal() {
+     return hasOriginal;
+ }
+ 
+-uint32_t OTRGlobals::GetInterpolationFPS() {
++#ifdef __ANDROID__
++namespace {
++std::atomic<int> sAdaptiveLevel{ 0 }; // 0 = everything as the user configured it
++std::atomic<uint32_t> sAdaptiveUserFps{ 20 };
++std::atomic<float> sAdaptiveEffRes{ 1.0f };
++
++// Keeps the game at full speed on slow phones. When the game logic falls below 20 ticks per second the quality goes
++// down step by step (internal resolution first, then the interpolated FPS) and goes back up when there is room.
++// It is on by default. Create the folder SOH/adaptive_off to disable it, or SOH/adaptive_keep_res to leave the
++// resolution alone and only lower the FPS.
++bool AdaptiveEnabled() {
++    static const bool enabled = !PerfLog::FolderExists("adaptive_off");
++    return enabled;
++}
++
++bool AdaptiveChangesResolution() {
++    static const bool enabled = !PerfLog::FolderExists("adaptive_keep_res");
++    return enabled;
++}
++
++constexpr float kAdaptiveLowResolution = 0.5f;
++
++struct AdaptiveStep {
++    float resolution;
++    int fps;
++};
++
++struct AdaptiveLadder {
++    AdaptiveStep steps[4];
++    int count = 0;
++};
++
++// Quality ladder, best first. Measured on a Helio G25 / PowerVR GE8320: half resolution sustains 25 FPS where full
++// resolution sustains 20, while 75% saves almost nothing.
++AdaptiveLadder MakeAdaptiveLadder(float userRes, int userFps) {
++    AdaptiveLadder ladder;
++    ladder.steps[ladder.count++] = { userRes, userFps };
++    float low = std::min(userRes, kAdaptiveLowResolution);
++    float res = userRes;
++    if (AdaptiveChangesResolution() && low < userRes - 0.01f) {
++        res = low;
++        ladder.steps[ladder.count++] = { res, userFps };
++    }
++    if (userFps > 25) {
++        ladder.steps[ladder.count++] = { res, 25 };
++    }
++    if (userFps > 20) {
++        ladder.steps[ladder.count++] = { res, 20 };
++    }
++    return ladder;
++}
++} // namespace
++
++static uint32_t AdaptiveCap(uint32_t fps) {
++    if (!AdaptiveEnabled()) {
++        return fps;
++    }
++    sAdaptiveUserFps = fps;
++    AdaptiveLadder ladder = MakeAdaptiveLadder(CVarGetFloat("gSettings.InternalResolution", 1.0f), (int)fps);
++    int level = std::min(sAdaptiveLevel.load(), ladder.count - 1);
++    return (uint32_t)std::min(ladder.steps[level].fps, (int)fps);
++}
++
++// Applies the internal resolution of the current quality level. Runs on the render thread, once per game tick.
++static void AdaptiveApplyResolution() {
++    if (!AdaptiveChangesResolution() || CVarGetInteger("gAdvancedResolution.Enabled", 0) != 0) {
++        return;
++    }
++    static float lastApplied = -1.0f;
++    static float lastUser = -1.0f;
++    float userRes = CVarGetFloat("gSettings.InternalResolution", 1.0f);
++    AdaptiveLadder ladder = MakeAdaptiveLadder(userRes, (int)sAdaptiveUserFps.load());
++    int level = std::min(sAdaptiveLevel.load(), ladder.count - 1);
++    float wanted = ladder.steps[level].resolution;
++    // when the user moves the slider the menu has just applied the user's value: apply ours again
++    bool userChanged = std::fabs(userRes - lastUser) > 0.001f;
++    lastUser = userRes;
++    if (std::fabs(wanted - lastApplied) > 0.001f || (userChanged && level > 0)) {
++        auto window = Ship::Context::GetInstance()->GetWindow();
++        if (window != nullptr) {
++            window->SetResolutionMultiplier(wanted);
++            lastApplied = wanted;
++            sAdaptiveEffRes = wanted;
++        }
++    }
++}
++
++namespace {
++// Decision logic of the adaptive quality ladder. It knows nothing about clocks or settings: it only receives the
++// time of every game tick, which keeps it easy to test.
++class AdaptiveController {
++  public:
++    // Returns the level to use after this tick (0 = best quality, levelCount - 1 = lowest).
++    int OnTick(double now, int level, int levelCount) {
++        if (!mHaveLast) {
++            mHaveLast = true;
++            mLastTick = now;
++            mStart = now;
++            return level;
++        }
++        double gap = now - mLastTick;
++        mLastTick = now;
++        // Long gaps are scene loads or one-off hitches, not a lack of speed: they are not counted.
++        if (gap > 0.15) {
++            return level;
++        }
++        // Right after raising the quality: a quick check, so a bad try is undone in about a second.
++        if (mProbing) {
++            mProbeSeconds += gap;
++            mProbeTicks++;
++            if (mProbeTicks >= 20) {
++                mProbing = false;
++                double probeRate = mProbeTicks / mProbeSeconds;
++                if (probeRate < 18.5 && level < levelCount - 1) {
++                    mLastRate = probeRate;
++                    return Lower(now, level);
++                }
++            }
++        }
++        mActiveSeconds += gap;
++        mActiveTicks++;
++        if (mActiveSeconds < 2.0) {
++            return level;
++        }
++        // Tick rate of the last window (the game runs at 20 ticks per second at full speed).
++        double rate = mActiveTicks / mActiveSeconds;
++        mActiveSeconds = 0.0;
++        mActiveTicks = 0;
++        mLastRate = rate;
++        // Nothing is decided during the first seconds (start-up, shader compilation).
++        if (now - mStart < 30.0) {
++            return level;
++        }
++        if (mRaiseWait > 15 && now - mLastFailure > 300.0) {
++            mRaiseWait = 15;
++        }
++        if (rate < 19.4 && level < levelCount - 1) {
++            return Lower(now, level);
++        }
++        if (rate >= 19.85 && level > 0 && now >= mHoldUntil) {
++            if (++mStable >= 6) {
++                return Raise(now, level);
++            }
++        } else if (rate < 19.85) {
++            mStable = 0;
++        }
++        return level;
++    }
++
++    double LastRate() const {
++        return mLastRate;
++    }
++
++  private:
++    int Lower(double now, int level) {
++        // Going down soon after a raise means that the raise did not work: wait longer before trying again.
++        if (now - mLastRaise < 45.0) {
++            mRaiseWait = std::min(mRaiseWait * 2, 120);
++            mLastFailure = now;
++        }
++        mHoldUntil = now + mRaiseWait;
++        mStable = 0;
++        mProbing = false;
++        mActiveSeconds = 0.0;
++        mActiveTicks = 0;
++        return level + 1;
++    }
++
++    int Raise(double now, int level) {
++        mLastRaise = now;
++        mStable = 0;
++        mProbing = true;
++        mProbeSeconds = 0.0;
++        mProbeTicks = 0;
++        mActiveSeconds = 0.0;
++        mActiveTicks = 0;
++        return level - 1;
++    }
++
++    bool mHaveLast = false;
++    bool mProbing = false;
++    double mStart = 0.0;
++    double mLastTick = 0.0;
++    double mHoldUntil = 0.0;
++    double mLastRaise = -1e9;
++    double mLastFailure = -1e9;
++    double mLastRate = 0.0;
++    double mActiveSeconds = 0.0;
++    double mProbeSeconds = 0.0;
++    int mActiveTicks = 0;
++    int mProbeTicks = 0;
++    int mStable = 0;
++    int mRaiseWait = 15; // seconds to wait before trying a better level; doubles after every failed try
++};
++} // namespace
++
++// Called once per game tick.
++static void AdaptiveFpsTick() {
++    if (!AdaptiveEnabled()) {
++        return;
++    }
++    AdaptiveApplyResolution();
++    static AdaptiveController controller;
++    static const std::chrono::steady_clock::time_point processStart = std::chrono::steady_clock::now();
++    double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - processStart).count();
++    AdaptiveLadder ladder =
++        MakeAdaptiveLadder(CVarGetFloat("gSettings.InternalResolution", 1.0f), (int)sAdaptiveUserFps.load());
++    int level = std::min(sAdaptiveLevel.load(), ladder.count - 1);
++    int newLevel = controller.OnTick(now, level, ladder.count);
++    if (newLevel != level) {
++        sAdaptiveLevel = newLevel;
++        PerfLog::WriteLine(fmt::format("[perf] adaptive: ticks/s={:.2f} level {} -> {} (res {:.2f}, fps {})",
++                                       controller.LastRate(), level, newLevel, ladder.steps[newLevel].resolution,
++                                       ladder.steps[newLevel].fps));
++    }
++}
++#else
++static uint32_t AdaptiveCap(uint32_t fps) {
++    return fps;
++}
++static void AdaptiveFpsTick() {}
++#endif
++
++static uint32_t BaseInterpolationFPS() {
+     if (CVarGetInteger(CVAR_SETTING("MatchRefreshRate"), 0)) {
+         return Ship::Context::GetInstance()->GetWindow()->GetCurrentRefreshRate();
+     } else if (CVarGetInteger(CVAR_VSYNC_ENABLED, 1) ||
+@@ -1173,6 +1404,10 @@ uint32_t OTRGlobals::GetInterpolationFPS() {
+     return CVarGetInteger(CVAR_SETTING("InterpolationFPS"), 20);
+ }
+ 
++uint32_t OTRGlobals::GetInterpolationFPS() {
++    return AdaptiveCap(BaseInterpolationFPS());
++}
++
+ extern "C" void OTRMessage_Init();
+ extern "C" void AudioMgr_CreateNextAudioBuffer(s16* samples, u32 num_samples);
+ extern "C" void AudioPlayer_Play(const uint8_t* buf, uint32_t len);
+@@ -1181,6 +1416,14 @@ extern "C" int AudioPlayer_GetDesiredBuffered(void);
+ std::unordered_map<std::string, ExtensionEntry> ExtensionCache;
+ 
+ void OTRAudio_Thread() {
++#ifdef __ANDROID__
++    // The audio thread runs with a higher priority; create the folder SOH/audio_prio_off to disable it.
++    if (!PerfLog::FolderExists("audio_prio_off")) {
++        errno = 0;
++        int rc = setpriority(PRIO_PROCESS, 0, -16);
++        PerfLog::WriteLine(fmt::format("[perf] audio thread priority: rc={} errno={}", rc, errno));
++    }
++#endif
+     while (audio.running) {
+         {
+             std::unique_lock<std::mutex> Lock(audio.mutex);
+@@ -1919,6 +2162,10 @@ void RunCommands(Gfx* Commands, const std::vector<std::unordered_map<Mtx*, MtxF>
+ 
+ // C->C++ Bridge
+ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
++#ifdef __ANDROID__
++    const auto perfTickStart = PerfLog::Now();
++    AdaptiveFpsTick();
++#endif
+     {
+         std::unique_lock<std::mutex> Lock(audio.mutex);
+         audio.processing = true;
+@@ -1956,6 +2203,14 @@ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
+ 
+     time -= fps;
+ 
++#ifdef __ANDROID__
++    if (PerfLog::Enabled()) {
++        PerfLog::SetExtra(fmt::format("res={:.2f} res_eff={:.2f} user_fps={} eff_fps={} adaptive={} level={}",
++                                      CVarGetFloat("gSettings.InternalResolution", 1.0f), sAdaptiveEffRes.load(),
++                                      sAdaptiveUserFps.load(), fps, AdaptiveEnabled() ? 1 : 0, sAdaptiveLevel.load()));
++    }
++    const auto perfInterpEnd = PerfLog::Now();
++#endif
+     if (wnd != nullptr) {
+         wnd->SetTargetFps(fps);
+     }
+@@ -1967,6 +2222,9 @@ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
+     }
+ 
+     RunCommands(commands, mtx_replacements);
++#ifdef __ANDROID__
++    const auto perfRenderEnd = PerfLog::Now();
++#endif
+ 
+     last_fps = fps;
+     last_update_rate = R_UPDATE_RATE;
+@@ -1977,6 +2235,9 @@ extern "C" void Graph_ProcessGfxCommands(Gfx* commands) {
+             audio.cv_from_thread.wait(Lock);
+         }
+     }
++#ifdef __ANDROID__
++    PerfLog::Tick(perfTickStart, perfInterpEnd, perfRenderEnd, PerfLog::Now());
++#endif
+ 
+     bool curAltAssets = CVarGetInteger(CVAR_SETTING("AltAssets"), 1);
+     if (prevAltAssets != curAltAssets) {
